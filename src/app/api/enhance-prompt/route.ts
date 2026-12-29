@@ -27,25 +27,40 @@ export async function POST(req: NextRequest) {
     const input = parsed.data;
 
     if (!isLiveApiEnabled()) {
-      const localResult = enhancePromptLocally({
+      return NextResponse.json(
+        enhancePromptLocally({
+          prompt: input.prompt,
+          style: input.style,
+          cameraMotion: input.cameraMotion,
+          generationMode: input.generationMode,
+        })
+      );
+    }
+
+    try {
+      const result = await enhancePromptWithGemini({
         prompt: input.prompt,
         style: input.style,
         cameraMotion: input.cameraMotion,
         generationMode: input.generationMode,
+        aspectRatio: input.aspectRatio,
+        hasReferenceImage: input.hasReferenceImage,
       });
-      return NextResponse.json(localResult);
+      return NextResponse.json(result);
+    } catch (err) {
+      console.warn(
+        "[video-studio] Prompt enhancer fallback activated:",
+        err instanceof Error ? err.message : err
+      );
+      return NextResponse.json(
+        enhancePromptLocally({
+          prompt: input.prompt,
+          style: input.style,
+          cameraMotion: input.cameraMotion,
+          generationMode: input.generationMode,
+        })
+      );
     }
-
-    const result = await enhancePromptWithGemini({
-      prompt: input.prompt,
-      style: input.style,
-      cameraMotion: input.cameraMotion,
-      generationMode: input.generationMode,
-      aspectRatio: input.aspectRatio,
-      hasReferenceImage: input.hasReferenceImage,
-    });
-
-    return NextResponse.json(result);
   } catch (err) {
     return NextResponse.json(
       { error: formatPublicError(err) },

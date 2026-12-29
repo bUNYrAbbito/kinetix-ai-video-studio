@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { Readable } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
+import { formatPublicError } from "@/lib/gemini";
 import { resolveVideoPath } from "@/lib/history-store";
 import { isSafeJobId } from "@/lib/validation";
 
@@ -75,7 +76,7 @@ export async function GET(
     });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to stream video." },
+      { error: formatPublicError(err) },
       { status: 500 }
     );
   }

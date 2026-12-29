@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { GenerateVideosOperation, GoogleGenAI } from "@google/genai";
 import fs from "node:fs/promises";
 import { DEFAULT_NEGATIVE_PROMPT } from "@/lib/presets";
@@ -20,11 +21,56 @@ export function getApiKey(): string | undefined {
 }
 
 export function getDefaultTextModel(): string {
-  return process.env.GEMINI_TEXT_MODEL?.trim() || "gemini-4-hydrogen";
+  return process.env.GEMINI_TEXT_MODEL?.trim() || "gemini-3.5-flash-lite";
 }
 
 export function getDefaultVideoModel(): string {
   return process.env.GEMINI_VIDEO_MODEL?.trim() || "gemini-omni-1.2-flash";
+}
+
+let videoFallbackState: { keyHash: string; blockedUntil: number } | null = null;
+const TIER_COOLDOWN_MS = 10 * 60 * 1000;
+
+function hashKey(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+export function isQuotaOrTierError(err: unknown): boolean {
+  const raw =
+    err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+  const status =
+    typeof err === "object" && err !== null && "statusCode" in err
+      ? Number((err as { statusCode?: unknown }).statusCode)
+      : undefined;
+  return (
+    status === 429 ||
+    status === 403 ||
+    /limit:\s*0|free tier|too_many_requests|resource_exhausted|quota|billing|rate limit|not supported/i.test(
+      raw
+    )
+  );
+}
+
+export function isExplicitTierUnavailable(err: unknown): boolean {
+  const raw =
+    err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+  return /limit:\s*0|free tier|billing|paid tier|upgrade your tier/i.test(raw);
+}
+
+export function isVideoTierTemporarilyUnavailable(): boolean {
+  const key = getApiKey();
+  if (!key || !videoFallbackState) return false;
+  if (videoFallbackState.keyHash !== hashKey(key)) return false;
+  return Date.now() < videoFallbackState.blockedUntil;
+}
+
+export function markVideoTierUnavailable(): void {
+  const key = getApiKey();
+  if (!key) return;
+  videoFallbackState = {
+    keyHash: hashKey(key),
+    blockedUntil: Date.now() + TIER_COOLDOWN_MS,
+  };
 }
 
 export function isLiveApiEnabled(): boolean {
@@ -82,18 +128,24 @@ export async function enhancePromptWithGemini(params: {
     `Idea: ${params.prompt}`,
   ].join("\n");
 
-  const response = await ai.interactions.create({
-    model,
-    system_instruction: systemInstruction,
-    input: userPayload,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
+  const response = await ai.interactions.create(
+    {
+      model,
+      system_instruction: systemInstruction,
+      input: userPayload,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+      },
+      generation_config: {
+        temperature: 0.7,
+      },
     },
-    generation_config: {
-      temperature: 0.7,
-    },
-  });
+    {
+      timeout_ms: 18_000,
+      retries: { strategy: "none" },
+    }
+  );
 
   const text = response.output_text?.trim();
   if (!text) {
@@ -198,19 +250,25 @@ export async function startLiveVideoGeneration(
         ]
       : finalText;
 
-    const interaction = await ai.interactions.create({
-      model: params.model,
-      input,
-      background: true,
-      store: true,
-      response_format: {
-        type: "video",
-        aspect_ratio: params.aspectRatio,
-        resolution: params.resolution,
-        duration: `${params.durationSeconds}s`,
-        delivery: "uri",
+    const interaction = await ai.interactions.create(
+      {
+        model: params.model,
+        input,
+        background: true,
+        store: true,
+        response_format: {
+          type: "video",
+          aspect_ratio: params.aspectRatio,
+          resolution: params.resolution,
+          duration: `${params.durationSeconds}s`,
+          delivery: "uri",
+        },
       },
-    });
+      {
+        timeout_ms: 20_000,
+        retries: { strategy: "none" },
+      }
+    );
 
     if (interaction.status === "completed") {
       const extracted = await extractVideoFromInteraction(ai, interaction);
@@ -293,12 +351,12 @@ async function extractVideoFromInteraction(
           if (fInfo.state === "FAILED") {
             throw new Error("Video processing failed.");
           }
-          if (fInfo.state && fInfo.state !== "ACTIVE") {
+          if (fInfo.state !== "ACTIVE") {
             return { buffer: null, pendingFileId: fileMatch[1] };
           }
         } catch (err) {
-          // If state check throws something non-transient, fall through to URI fetch
           if (err instanceof Error && /failed/i.test(err.message)) throw err;
+          return { buffer: null, pendingFileId: fileMatch[1] };
         }
       }
       return { buffer: await fetchGoogleVideoUri(block.uri) };

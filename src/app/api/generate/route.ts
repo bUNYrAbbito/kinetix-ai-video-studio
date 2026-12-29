@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   formatPublicError,
   getDefaultVideoModel,
+  isExplicitTierUnavailable,
   isLiveApiEnabled,
+  isQuotaOrTierError,
+  isVideoTierTemporarilyUnavailable,
+  markVideoTierUnavailable,
   startLiveVideoGeneration,
 } from "@/lib/gemini";
 import {
@@ -21,6 +25,43 @@ import {
 import type { ServerVideoJob } from "@/types/video";
 
 export const dynamic = "force-dynamic";
+
+function buildLocalFallbackJob(params: {
+  prompt: string;
+  originalPrompt?: string;
+  negativePrompt?: string;
+  generationMode: ServerVideoJob["generationMode"];
+  model: string;
+  apiKind: ServerVideoJob["apiKind"];
+  aspectRatio: ServerVideoJob["aspectRatio"];
+  resolution: ServerVideoJob["resolution"];
+  durationSeconds: ServerVideoJob["durationSeconds"];
+  style: ServerVideoJob["style"];
+  cameraMotion: ServerVideoJob["cameraMotion"];
+  sourceImageName?: string;
+  createdAt: string;
+}): ServerVideoJob {
+  return {
+    id: createJobId("clip"),
+    prompt: params.prompt,
+    originalPrompt: params.originalPrompt,
+    negativePrompt: params.negativePrompt,
+    generationMode: params.generationMode,
+    engineMode: "local",
+    model: params.model,
+    apiKind: params.apiKind,
+    aspectRatio: params.aspectRatio,
+    resolution: params.resolution,
+    durationSeconds: params.durationSeconds,
+    style: params.style,
+    cameraMotion: params.cameraMotion,
+    status: "processing",
+    progress: 10,
+    statusMessage: "Preparing your scene…",
+    sourceImageName: params.sourceImageName,
+    createdAt: params.createdAt,
+  };
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -64,14 +105,12 @@ export async function POST(req: NextRequest) {
     );
     const createdAt = new Date().toISOString();
 
-    if (!isLiveApiEnabled()) {
-      const localJob: ServerVideoJob = {
-        id: createJobId("clip"),
+    const makeLocalResponse = () => {
+      const localJob = buildLocalFallbackJob({
         prompt: input.prompt,
         originalPrompt: input.originalPrompt,
         negativePrompt: input.negativePrompt,
         generationMode: input.generationMode,
-        engineMode: "local",
         model: modelOption.id,
         apiKind: modelOption.apiKind,
         aspectRatio: input.aspectRatio,
@@ -79,34 +118,49 @@ export async function POST(req: NextRequest) {
         durationSeconds: input.durationSeconds,
         style: input.style,
         cameraMotion: input.cameraMotion,
-        status: "processing",
-        progress: 10,
-        statusMessage: "Preparing your scene…",
         sourceImageName: input.image?.fileName,
         createdAt,
-      };
+      });
       return NextResponse.json({
         job: toPublicJob(localJob),
         localRender: true,
       });
+    };
+
+    if (!isLiveApiEnabled() || isVideoTierTemporarilyUnavailable()) {
+      return makeLocalResponse();
     }
 
     const jobId = createJobId("clip");
-    const startResult = await startLiveVideoGeneration({
-      model: modelOption.id,
-      apiKind: modelOption.apiKind,
-      prompt: finalPrompt,
-      negativePrompt: input.negativePrompt,
-      aspectRatio: input.aspectRatio,
-      resolution: input.resolution,
-      durationSeconds: input.durationSeconds,
-      image: input.image
-        ? {
-            base64: input.image.base64,
-            mimeType: input.image.mimeType,
-          }
-        : undefined,
-    });
+    let startResult;
+    try {
+      startResult = await startLiveVideoGeneration({
+        model: modelOption.id,
+        apiKind: modelOption.apiKind,
+        prompt: finalPrompt,
+        negativePrompt: input.negativePrompt,
+        aspectRatio: input.aspectRatio,
+        resolution: input.resolution,
+        durationSeconds: input.durationSeconds,
+        image: input.image
+          ? {
+              base64: input.image.base64,
+              mimeType: input.image.mimeType,
+            }
+          : undefined,
+      });
+    } catch (err) {
+      if (isQuotaOrTierError(err)) {
+        if (isExplicitTierUnavailable(err)) {
+          markVideoTierUnavailable();
+        }
+        console.warn(
+          "[video-studio] Live video model unavailable on current API tier; using local renderer fallback."
+        );
+        return makeLocalResponse();
+      }
+      throw err;
+    }
 
     if (
       startResult.status === "completed" &&
